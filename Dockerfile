@@ -65,8 +65,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /app
 COPY --from=builder /app/target/release/server /app/server
-COPY --from=builder /app
-/client/dist /app/client/dist
+COPY --from=builder /app/client/dist /app/client/dist
 
 ENV PORT=8081
 ENV STATIC_DIR=/app/client/dist
