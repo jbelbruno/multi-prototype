@@ -179,7 +179,22 @@ pub struct SnapshotHeader {
     pub near_count: u8,
     pub mid_count: u8,
     pub far_count: u8,
+    /// Ticks de input que el servidor tiene por delante del último simulado (el más nuevo recibido
+    /// menos `ack_client_tick`). Negativo si los inputs del jugador llegan tarde. El cliente acelera
+    /// o frena un poco su reloj de ticks para mantenerlo en `INPUT_TARGET_DEPTH`.
+    pub input_depth: i8,
+    /// Ticks que el servidor tuvo que simular sin input del jugador desde el snapshot anterior (sus
+    /// inputs llegaban tarde), hasta 7.
+    pub input_starved: u8,
+    /// Cuándo aplicó el servidor el último reset del jugador: 0 si no aplicó ninguno en los últimos
+    /// `RESET_ECHO_TICKS` ticks y, si no, 1 más los ticks de ese reset a `ack_client_tick`. Con esto
+    /// el cliente sabe si un reset suyo que llegó tarde (el servidor lo aplica en el siguiente tick
+    /// que simula) ya está aplicado. Comparte byte con `input_starved`.
+    pub reset_age: u8,
 }
+
+/// Ventana de `SnapshotHeader::reset_age`: un reset aplicado hace más ticks ya no se informa.
+pub const RESET_ECHO_TICKS: u32 = 31;
 
 #[derive(Clone, Copy, Debug)]
 pub struct NearEntity {
@@ -224,8 +239,8 @@ pub fn write_snapshot_header(buf: &mut [u8], h: SnapshotHeader) {
     buf[18] = h.near_count;
     buf[19] = h.mid_count;
     buf[20] = h.far_count;
-    buf[21] = 0; // reservado / alineación futura
-    buf[22] = 0;
+    buf[21] = h.input_depth as u8;
+    buf[22] = h.input_starved.min(7) | (h.reset_age.min(RESET_ECHO_TICKS as u8) << 3);
 }
 
 pub fn read_snapshot_header(buf: &[u8]) -> Option<SnapshotHeader> {
@@ -243,6 +258,9 @@ pub fn read_snapshot_header(buf: &[u8]) -> Option<SnapshotHeader> {
         near_count: buf[18],
         mid_count: buf[19],
         far_count: buf[20],
+        input_depth: buf[21] as i8,
+        input_starved: buf[22] & 7,
+        reset_age: buf[22] >> 3,
     })
 }
 
@@ -364,4 +382,46 @@ pub fn read_far_record(buf: &[u8], offset: usize) -> Option<(FarEntity, usize)> 
         },
         offset + FAR_RECORD_BYTES,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `input_starved` y `reset_age` comparten el byte 22 de la cabecera: los dos vuelven intactos
+    /// dentro de su rango, y fuera de él se recortan sin pisarse.
+    #[test]
+    fn cabecera_con_reset_y_ticks_sin_input() {
+        let base = SnapshotHeader {
+            server_tick: 123_456,
+            ack_client_tick: 98_765,
+            total_racers: 800,
+            tick_duration_us: 4_100,
+            my_rank: 17,
+            my_lap: 3,
+            my_speed_mps: 22.5,
+            near_count: 1,
+            mid_count: 2,
+            far_count: 3,
+            input_depth: -5,
+            input_starved: 0,
+            reset_age: 0,
+        };
+        let mut buf = [0u8; SNAPSHOT_HEADER_BYTES];
+        buf[0] = MSG_SNAPSHOT;
+        for starved in [0u8, 1, 6, 7, 200] {
+            for age in [0u8, 1, 2, 30, 31, 200] {
+                let h = SnapshotHeader {
+                    input_starved: starved,
+                    reset_age: age,
+                    ..base
+                };
+                write_snapshot_header(&mut buf, h);
+                let h = read_snapshot_header(&buf).unwrap();
+                assert_eq!(h.input_starved, starved.min(7));
+                assert_eq!(h.reset_age, age.min(RESET_ECHO_TICKS as u8));
+                assert_eq!((h.ack_client_tick, h.input_depth, h.far_count), (98_765, -5, 3));
+            }
+        }
+    }
 }

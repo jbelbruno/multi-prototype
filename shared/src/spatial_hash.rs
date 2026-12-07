@@ -49,6 +49,23 @@ impl SpatialHashGrid {
         self.cells[cz * self.cols + cx].push(id);
     }
 
+    /// Llama a `f` con cada id de las celdas que tocan el cuadrado de lado `2 * r` centrado en
+    /// (x, z); la distancia exacta la comprueba quien llama, con sus propias posiciones.
+    pub fn for_each_near(&self, x: f32, z: f32, r: f32, mut f: impl FnMut(u16)) {
+        let min_cx = self.cell_x(x - r);
+        let max_cx = self.cell_x(x + r);
+        let min_cz = self.cell_z(z - r);
+        let max_cz = self.cell_z(z + r);
+        for cz in min_cz..=max_cz {
+            let row_off = cz * self.cols;
+            for cx in min_cx..=max_cx {
+                for &id in &self.cells[row_off + cx] {
+                    f(id);
+                }
+            }
+        }
+    }
+
     /// Clasifica en una sola pasada espacial:
     /// - `near_out`: los camiones más cercanos dentro de `r1` (20 Hz), hasta `max_near` contando a
     ///   `self_id`, que va siempre en el índice 0.
