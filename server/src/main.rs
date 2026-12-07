@@ -20,10 +20,45 @@ use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 
 use shared::constants::*;
-use shared::physics::{lerp, normalize_angle, step_car_kinematics, CarInput, CarState};
+use shared::physics::{
+    normalize_angle, resolve_wall, step_car_predicted_with_neighbors, turn_capacity, CarInput,
+    CarState, NeighborSphere,
+};
 use shared::protocol::*;
 use shared::spatial_hash::SpatialHashGrid;
-use shared::track::TrackData;
+use shared::track::{bot_cruise_speed, TrackData};
+
+/// Inputs como mucho en la cola de un jugador (2 s); los más viejos se descartan.
+const MAX_INPUT_QUEUE: usize = 40;
+/// Con más inputs que estos en la cola se simulan dos ticks del jugador en uno del servidor.
+const CATCHUP_INPUT_DEPTH: usize = 4;
+/// Un input más de 3 s por delante del último tick simulado resincroniza la cola.
+const MAX_INPUT_LEAD: u32 = 60;
+/// Radio (m) en el que se buscan los camiones que pueden tocar a un humano en un tick.
+const HUMAN_CONTACT_QUERY_RADIUS: f32 = 9.0;
+// IA de los bots. Con 800 camiones en ~630 m de pista hay uno cada ~5 m por carril: cualquier regla
+// de "seguir al de delante" acaba en un atasco que llena la pista (se probó: los bots se quedaban
+// arrastrándose o parados). Así que no frenan por los demás bots; evitan los conflictos: cambian a
+// carriles cercanos, se apartan de los que llevan al lado, frenan solo por las curvas y nunca embisten
+// a un humano.
+/// Distancia (m) entre centros por debajo de la cual un bot se aparta de un camión que lleva al lado.
+const BOT_SEPARATION: f32 = 2.6;
+/// Distancia (m) por delante, sobre la pista, a la que un bot ve a un jugador humano para rodearlo.
+const BOT_HUMAN_LOOKAHEAD: f32 = 30.0;
+/// Un humano por debajo de esta velocidad (m/s), o recién colocado, es transparente para los bots: si
+/// no, era una roca en mitad del tráfico contra la que rebotaban en casi cada tick.
+const HUMAN_GHOST_SPEED: f32 = 3.0;
+/// Ticks (2 s) que un humano es transparente para los bots al entrar o tras un reset.
+const HUMAN_GHOST_TICKS: u32 = 40;
+/// Capas de colisión de Avian (los muros quedan en la capa por defecto).
+const LAYER_BOT: u32 = 1 << 1;
+const LAYER_HUMAN: u32 = 1 << 2;
+
+fn human_layers(ghost: bool) -> CollisionLayers {
+    // Los humanos solo chocan con los bots en Avian: con los muros y entre ellos los resuelve la
+    // física compartida (son cinemáticos).
+    CollisionLayers::from_bits(LAYER_HUMAN, if ghost { 0 } else { LAYER_BOT })
+}
 
 struct FastRng(u32);
 impl FastRng {
@@ -74,11 +109,25 @@ struct HumanSession {
     ring1_radius: f32,
     ring2_radius: f32,
     far_cursor: usize,
+    /// Último tick del cliente simulado. El siguiente es siempre `ack_client_tick + 1`, haya llegado
+    /// su input o no (ver `pre_physics_driver_system`).
     ack_client_tick: u32,
     /// Jitter buffer ordenado por `client_tick` alimentado por los paquetes redundantes de 4 ticks.
     input_queue: BTreeMap<u32, CarInput>,
+    /// Input para un tick cuyo input no llegó a tiempo: el más nuevo recibido.
     fallback_input: CarInput,
+    /// Tick más nuevo recibido, aunque llegara tarde.
+    newest_tick: u32,
+    /// Último tick con reset aplicado: las copias redundantes de un reset no lo repiten.
+    last_reset_tick: u32,
+    /// Un reset llegó tarde (su tick ya se había simulado sin él): se aplica en el siguiente.
     pending_reset: bool,
+    /// Tick del cliente en el que se aplicó su último reset (va en el snapshot: `reset_age`).
+    reset_applied_tick: Option<u32>,
+    /// `server_tick` del último paquete de inputs.
+    last_input_server_tick: u32,
+    /// Ticks simulados sin input (cola vacía) desde el último snapshot.
+    starved: u8,
     _reliable_tx: mpsc::Sender<Bytes>,
     unreliable_tx: watch::Sender<Bytes>,
     /// Buffer pre-alojado reutilizable por sesión (evita realojar vectores temporales en cada tick).
@@ -112,9 +161,27 @@ struct ArenaMeta {
     rank_by_id: Vec<u16>,
     active_ids_dense: Vec<u16>,
 
+    /// Carril actual de cada bot (se desplaza hacia `bot_lane_target`) y el que busca.
     bot_lane: Vec<f32>,
-    bot_skill: Vec<f32>,
+    bot_lane_target: Vec<f32>,
     bot_timer: Vec<f32>,
+    /// Desvío lateral (m) de cada camión respecto al eje de la pista, y su velocidad (m/s) a lo largo
+    /// de ella (negativa en contramano), del último tick.
+    track_lat: Vec<f32>,
+    track_v: Vec<f32>,
+    /// Ritmo de giro (rad/s) de cada bot: cambia de forma gradual.
+    bot_turn: Vec<f32>,
+    /// Empuje lateral (m/s) de cada bot para separarse de los camiones de al lado, y el humano más
+    /// cercano por delante en su zona: distancia (INFINITY = ninguno), desvío lateral, velocidad a lo
+    /// largo de la pista y si es transparente.
+    bot_push: Vec<f32>,
+    bot_h_gap: Vec<f32>,
+    bot_h_lat: Vec<f32>,
+    bot_h_speed: Vec<f32>,
+    bot_h_ghost: Vec<bool>,
+    /// Tick del servidor hasta el que cada humano es transparente para los bots, y si lo es ahora.
+    ghost_until: Vec<u32>,
+    is_ghost: Vec<bool>,
 
     sessions: HashMap<u32, HumanSession>,
 }
@@ -146,8 +213,18 @@ impl ArenaMeta {
             active_ids_dense: Vec::with_capacity(MAX_ENTITIES),
 
             bot_lane: vec![0.0; MAX_ENTITIES],
-            bot_skill: vec![0.85; MAX_ENTITIES],
+            bot_lane_target: vec![0.0; MAX_ENTITIES],
             bot_timer: vec![1.0; MAX_ENTITIES],
+            track_lat: vec![0.0; MAX_ENTITIES],
+            track_v: vec![0.0; MAX_ENTITIES],
+            bot_turn: vec![0.0; MAX_ENTITIES],
+            bot_push: vec![0.0; MAX_ENTITIES],
+            bot_h_gap: vec![f32::INFINITY; MAX_ENTITIES],
+            bot_h_lat: vec![0.0; MAX_ENTITIES],
+            bot_h_speed: vec![0.0; MAX_ENTITIES],
+            bot_h_ghost: vec![false; MAX_ENTITIES],
+            ghost_until: vec![0; MAX_ENTITIES],
+            is_ghost: vec![false; MAX_ENTITIES],
 
             sessions: HashMap::new(),
         }
@@ -170,10 +247,15 @@ impl ArenaMeta {
 
         let total_len = self.track.total_length;
         let (start_s, lane, init_spd, c_idx) = if bot {
-            let s = ((slot_idx as f32) * 0.42 + self.rng.next_f32() * 3.5).rem_euclid(total_len);
+            // Repartidos por toda la pista (secuencia de la razón áurea) en vez de amontonados en la
+            // mitad: al arrancar el servidor eran un montón con el doble de densidad.
+            let s = ((slot_idx as f32 * 0.618_034).fract() * total_len + self.rng.next_f32() * 0.4)
+                .rem_euclid(total_len);
             let l = ((slot_idx % 6) as f32 - 2.5) * 2.7 + (self.rng.next_f32() - 0.5) * 0.7;
             self.bot_lane[idx] = l;
-            self.bot_skill[idx] = 0.70 + self.rng.next_f32() * 0.34;
+            self.bot_lane_target[idx] = l;
+            self.bot_turn[idx] = 0.0;
+            // Su velocidad de crucero sale del id (`bot_cruise_speed`): el cliente la conoce.
             self.bot_timer[idx] = 1.5 + self.rng.next_f32() * 4.5;
             (s, l, 14.0 + self.rng.next_f32() * 6.0, (id % 7) as u8)
         } else {
@@ -197,25 +279,37 @@ impl ArenaMeta {
         self.color_idx[idx] = c_idx;
         self.lap[idx] = 1;
         self.track_s[idx] = start_s;
+        self.track_lat[idx] = lane;
+        self.track_v[idx] = init_spd;
         self.total_progress[idx] = if bot { start_s } else { 0.0 };
+        self.ghost_until[idx] = self.server_tick + HUMAN_GHOST_TICKS;
+        self.is_ghost[idx] = !bot;
 
         let vx = sample.yaw.sin() * init_spd;
         let vz = sample.yaw.cos() * init_spd;
 
-        // Entidad física nativa en Avian 3D (resuelta por el solver paralelo Graph-Coloring)
-        let ent = commands
-            .spawn((
-                TruckSlotId(id),
+        // Entidad física en Avian 3D. Los bots son dinámicos. Los humanos son cinemáticos: su
+        // movimiento lo calcula la física compartida (la misma que predice el cliente) y Avian solo
+        // los usa para empujar a los bots; ni los bots ni los muros los mueven.
+        let mut ent = commands.spawn((
+            TruckSlotId(id),
+            Collider::sphere(CAR_RADIUS),
+            LockedAxes::ROTATION_LOCKED.lock_translation_y(),
+            LinearVelocity(Vec3::new(vx, 0.0, vz)),
+            Friction::new(0.05),
+            Transform::from_xyz(sample.x, CAR_RADIUS, sample.z),
+        ));
+        if bot {
+            // Sin rebote ni amortiguación propia de Avian (la velocidad la fija la IA en cada tick).
+            ent.insert((
                 RigidBody::Dynamic,
-                Collider::sphere(CAR_RADIUS),
-                LockedAxes::ROTATION_LOCKED.lock_translation_y(),
-                LinearVelocity(Vec3::new(vx, 0.0, vz)),
-                LinearDamping(0.15),
-                Friction::new(0.05),
-                Restitution::new(0.25),
-                Transform::from_xyz(sample.x, CAR_RADIUS, sample.z),
-            ))
-            .id();
+                Restitution::ZERO,
+                CollisionLayers::from_bits(LAYER_BOT, u32::MAX),
+            ));
+        } else {
+            ent.insert((RigidBody::Kinematic, human_layers(true)));
+        }
+        let ent = ent.id();
 
         self.bevy_entity[idx] = Some(ent);
         Some(id)
@@ -274,7 +368,7 @@ fn setup_static_walls_system(mut commands: Commands, mut arena: ResMut<ArenaMeta
             // En Avian 3D, Collider::cuboid recibe longitudes completas (2 * half_extents)
             Collider::cuboid(w.hx * 2.0, w.hy * 2.0, w.hz * 2.0),
             Friction::new(0.05),
-            Restitution::new(0.2),
+            Restitution::ZERO,
             Transform::from_xyz(w.x, w.y, w.z).with_rotation(Quat::from_rotation_y(w.yaw)),
         ));
     }
@@ -312,6 +406,7 @@ fn pre_physics_driver_system(
                     });
                     // Se envía por canal FIABLE dedicado: no compite con snapshots
                     let _ = reliable_tx.try_send(Bytes::copy_from_slice(&welcome));
+                    let now_tick = arena.server_tick;
 
                     arena.sessions.insert(
                         session_id,
@@ -323,7 +418,12 @@ fn pre_physics_driver_system(
                             ack_client_tick: 0,
                             input_queue: BTreeMap::new(),
                             fallback_input: CarInput::default(),
+                            newest_tick: 0,
+                            last_reset_tick: 0,
                             pending_reset: false,
+                            reset_applied_tick: None,
+                            last_input_server_tick: now_tick,
+                            starved: 0,
                             _reliable_tx: reliable_tx,
                             unreliable_tx,
                             packet_scratch: vec![0u8; MAX_DATAGRAM_BYTES],
@@ -345,20 +445,34 @@ fn pre_physics_driver_system(
                 latest_tick,
                 frames,
             } => {
+                let server_tick = arena.server_tick;
                 if let Some(s) = arena.sessions.get_mut(&session_id) {
+                    s.last_input_server_tick = server_tick;
+                    // Un cliente muy por delante (reconexión con su contador de ticks, o tras un parón
+                    // de la red con el jugador ya dado por parado) se resincroniza: sus ticks de este
+                    // paquete son los siguientes que se simulan.
+                    if latest_tick > s.ack_client_tick.saturating_add(MAX_INPUT_LEAD) {
+                        s.input_queue.clear();
+                        s.ack_client_tick = latest_tick.saturating_sub(frames.len() as u32);
+                    }
                     for (tick, inp) in frames {
                         if tick > s.ack_client_tick {
-                            if inp.reset {
-                                s.pending_reset = true;
-                            }
                             s.input_queue.entry(tick).or_insert(inp);
+                        } else if inp.reset && tick > s.last_reset_tick {
+                            // Su tick ya se simuló sin él: el reset se aplica en el siguiente.
+                            s.pending_reset = true;
+                            s.last_reset_tick = tick;
+                        }
+                        if tick > s.newest_tick {
+                            s.newest_tick = tick;
+                            s.fallback_input = CarInput {
+                                reset: false,
+                                ..inp
+                            };
                         }
                     }
-                    while s.input_queue.len() > 8 {
+                    while s.input_queue.len() > MAX_INPUT_QUEUE {
                         s.input_queue.pop_first();
-                    }
-                    if latest_tick > s.ack_client_tick && s.input_queue.is_empty() {
-                        s.ack_client_tick = latest_tick;
                     }
                 }
             }
@@ -408,22 +522,194 @@ fn pre_physics_driver_system(
         }
     }
 
-    // Extraer 1 frame del jitter buffer por cada humano conectado
-    let mut human_cmds: HashMap<u16, (CarInput, bool)> = HashMap::with_capacity(arena.sessions.len());
+    // Inputs de cada humano para este tick. Se simula siempre el tick siguiente al último
+    // (`ack_client_tick + 1`): con su input si llegó y, si no, con el último recibido (o sin mandos
+    // si lleva 0,5 s sin mandar nada). Antes se
+    // tomaba el primero de la cola, así que un input perdido o tardío desfasaba la simulación del
+    // servidor respecto de la predicción del cliente (un tick de más o de menos) y eso se corregía
+    // con un tirón. Con la cola demasiado llena se simulan dos ticks; además el cliente ajusta su
+    // reloj para mantenerla cerca de `INPUT_TARGET_DEPTH` (ver `input_depth` en el snapshot).
+    let server_tick = arena.server_tick;
+    let mut human_plan: Vec<(u16, [Option<CarInput>; 2])> = Vec::with_capacity(arena.sessions.len());
     for s in arena.sessions.values_mut() {
-        let rst = s.pending_reset;
-        s.pending_reset = false;
-        let inp = if let Some((tick, queued_inp)) = s.input_queue.pop_first() {
-            s.ack_client_tick = tick;
-            s.fallback_input = queued_inp;
-            queued_inp
-        } else {
-            s.fallback_input
-        };
-        human_cmds.insert(s.entity_id, (inp, rst));
+        let silent = server_tick.wrapping_sub(s.last_input_server_tick) > SILENT_INPUT_TICKS;
+        let steps = if s.input_queue.len() > CATCHUP_INPUT_DEPTH { 2 } else { 1 };
+        let mut inputs = [None, None];
+        for slot in inputs.iter_mut().take(steps) {
+            if s.newest_tick == 0 && s.input_queue.is_empty() {
+                // Aún no ha llegado ningún input suyo (cargando): no se gastan ticks.
+                break;
+            }
+            let next = s.ack_client_tick.wrapping_add(1);
+            let mut inp = match s.input_queue.remove(&next) {
+                Some(inp) => {
+                    if inp.reset {
+                        s.last_reset_tick = next;
+                    }
+                    inp
+                }
+                None => {
+                    if s.input_queue.is_empty() {
+                        s.starved = s.starved.saturating_add(1);
+                    }
+                    if silent && s.input_queue.is_empty() {
+                        // Lleva 0,5 s sin mandar nada (pestaña oculta, red caída): se le sueltan los
+                        // mandos y rueda hasta pararse, gastando sus ticks. Antes el camión se movía
+                        // sin gastarlos, y al volver la red sus inputs atrasados se simulaban de dos en
+                        // dos por encima: saltos de metros, para él y para los demás.
+                        CarInput::default()
+                    } else {
+                        s.fallback_input
+                    }
+                }
+            };
+            if s.pending_reset {
+                s.pending_reset = false;
+                inp.reset = true;
+            }
+            if inp.reset {
+                s.reset_applied_tick = Some(next);
+            }
+            s.ack_client_tick = next;
+            *slot = Some(inp);
+        }
+        human_plan.push((s.entity_id, inputs));
     }
 
-    // Actualizar velocidades deseadas directamente sobre los componentes Avian 3D
+    // Humanos: la física compartida, la misma que predice el cliente, contra los camiones tal como
+    // quedaron al final del tick anterior (lo que el cliente recibió en el snapshot), que el paso
+    // avanza un tick con su velocidad. Se calculan todos antes de mover nada para que el orden no
+    // importe. Se anota si hubo un reset.
+    let mut human_moves: HashMap<usize, (CarState, CarState, CarInput, bool)> =
+        HashMap::with_capacity(human_plan.len());
+    {
+        let a = &*arena;
+        let mut nb_cars: Vec<CarState> = Vec::with_capacity(32);
+        let mut nbs: Vec<NeighborSphere> = Vec::with_capacity(32);
+        for (eid, inputs) in &human_plan {
+            let idx = *eid as usize;
+            if idx == 0 || idx >= MAX_ENTITIES || !a.active[idx] {
+                continue;
+            }
+            let start = a.car[idx];
+            nb_cars.clear();
+            a.grid.for_each_near(start.x, start.z, HUMAN_CONTACT_QUERY_RADIUS, |id| {
+                let j = id as usize;
+                // Solo otros humanos: los bots no mueven a un humano (lo rodean o rebotan en él), así
+                // que el cliente lo predice sin depender de dónde cree que están los bots.
+                if j != idx && a.active[j] && !a.is_bot[j] {
+                    let c = a.car[j];
+                    let (dx, dz) = (c.x - start.x, c.z - start.z);
+                    if dx * dx + dz * dz < HUMAN_CONTACT_QUERY_RADIUS * HUMAN_CONTACT_QUERY_RADIUS {
+                        nb_cars.push(c);
+                    }
+                }
+            });
+            nbs.clear();
+            nbs.extend(nb_cars.iter().map(|c| NeighborSphere {
+                x: c.x,
+                z: c.z,
+                vx: c.yaw.sin() * c.speed,
+                vz: c.yaw.cos() * c.speed,
+            }));
+
+            let mut st = start;
+            let mut last = CarInput::default();
+            let mut stepped = false;
+            for (k, inp) in inputs.iter().flatten().enumerate() {
+                if k > 0 {
+                    // Segundo tick del jugador en este: vecinos un tick más adelante, extrapolados
+                    // como los extrapola el cliente.
+                    nbs.clear();
+                    nbs.extend(nb_cars.iter().map(|c| {
+                        let pose = a.track.pose_of(c.x, c.z, c.yaw, c.speed, c.seg_hint);
+                        neighbor_from_pose(&a.track, &a.track.extrapolate_pose(&pose, TICK_DT * k as f32))
+                    }));
+                }
+                step_car_predicted_with_neighbors(&mut st, *inp, &a.track, &nbs, TICK_DT);
+                last = *inp;
+                stepped = true;
+            }
+            if !stepped {
+                step_car_predicted_with_neighbors(&mut st, CarInput::default(), &a.track, &nbs, TICK_DT);
+            }
+            let reset = inputs.iter().flatten().any(|i| i.reset);
+            human_moves.insert(idx, (start, st, last, reset));
+        }
+    }
+
+    // Bots: camiones al lado de los que apartarse y el humano más cercano por delante, con las
+    // posiciones del final del tick anterior.
+    {
+        let a = &mut *arena;
+        let humans: Vec<usize> = a
+            .active_ids_dense
+            .iter()
+            .map(|&id| id as usize)
+            .filter(|&j| a.active[j] && !a.is_bot[j])
+            .collect();
+        let half_len = a.track.total_length * 0.5;
+        for &id in &a.active_ids_dense {
+            let i = id as usize;
+            if !a.is_bot[i] || !a.active[i] {
+                continue;
+            }
+            let c = a.car[i];
+            let (sy, cy) = (c.yaw.sin(), c.yaw.cos());
+            let lat_i = a.track_lat[i];
+            let mut push = 0.0;
+            let (car, active, is_bot, track_lat) = (&a.car, &a.active, &a.is_bot, &a.track_lat);
+            a.grid.for_each_near(c.x, c.z, BOT_SEPARATION + 1.5, |oid| {
+                let j = oid as usize;
+                if j == i || !active[j] {
+                    return;
+                }
+                let o = &car[j];
+                let (dx, dz) = (o.x - c.x, o.z - c.z);
+                // Más margen, y más empuje, con los humanos.
+                let (extra, weight) = if is_bot[j] { (0.0, 1.0) } else { (1.5, 2.0) };
+                let lim = BOT_SEPARATION + extra;
+                let d2 = dx * dx + dz * dz;
+                if d2 >= lim * lim || (dx * sy + dz * cy).abs() >= 2.2 + extra {
+                    return;
+                }
+                let dl = track_lat[j] - lat_i;
+                let sgn = if dl != 0.0 {
+                    dl.signum()
+                } else if j > i {
+                    1.0
+                } else {
+                    -1.0
+                };
+                push -= sgn * (lim - d2.sqrt()) * weight;
+            });
+            a.bot_push[i] = push;
+
+            let mut h_gap = f32::INFINITY;
+            for &j in &humans {
+                let mut ds = a.track_s[j] - a.track_s[i];
+                if ds > half_len {
+                    ds -= 2.0 * half_len;
+                } else if ds < -half_len {
+                    ds += 2.0 * half_len;
+                }
+                if ds > 0.0
+                    && ds < BOT_HUMAN_LOOKAHEAD
+                    && (a.track_lat[j] - lat_i).abs() < 3.2
+                    && ds - 1.7 < h_gap
+                {
+                    h_gap = ds - 1.7;
+                    a.bot_h_lat[i] = a.track_lat[j];
+                    // A lo largo de la pista: uno cruzado o en contramano no "va" a su velocidad
+                    // (con la de su rumbo los bots no frenaban y lo embestían).
+                    a.bot_h_speed[i] = a.track_v[j];
+                    a.bot_h_ghost[i] = a.is_ghost[j];
+                }
+            }
+            a.bot_h_gap[i] = h_gap;
+        }
+    }
+
     for (slot_id, mut tf, mut lin_vel) in &mut q_trucks {
         let idx = slot_id.0 as usize;
         if !arena.active[idx] {
@@ -431,57 +717,148 @@ fn pre_physics_driver_system(
         }
 
         if arena.is_bot[idx] {
+            let speed = arena.car[idx].speed;
+            let s_i = arena.track_s[idx];
+
+            // Carril: de vez en cuando uno cercano (antes, cualquier punto de la calzada: cruzaban la
+            // pista en diagonal entre el tráfico).
             arena.bot_timer[idx] -= TICK_DT;
             if arena.bot_timer[idx] <= 0.0 {
-                arena.bot_timer[idx] = 2.0 + arena.rng.next_f32() * 4.5;
-                arena.bot_lane[idx] = (arena.rng.next_f32() * 2.0 - 1.0) * (ROAD_HALF_WIDTH - 1.6);
+                arena.bot_timer[idx] = 4.0 + arena.rng.next_f32() * 6.0;
+                arena.bot_lane_target[idx] = (arena.bot_lane[idx]
+                    + (arena.rng.next_f32() * 2.0 - 1.0) * 2.5)
+                    .clamp(-6.5, 6.5);
             }
 
-            let look_ahead = 11.0 + arena.car[idx].speed * 0.42;
-            let aim = arena
-                .track
-                .sample_at_distance(arena.track_s[idx] + look_ahead, arena.bot_lane[idx]);
-            let desired_yaw = (aim.x - tf.translation.x).atan2(aim.z - tf.translation.z);
-            let yaw_err = normalize_angle(desired_yaw - arena.car[idx].yaw);
+            // Velocidad: su ritmo, limitado por las curvas de los próximos 28 m de su carril (antes
+            // frenaba según el error de rumbo, que cambia en cada tick, y el pelotón iba a tirones). La
+            // regla está en `shared` porque el cliente la usa para extrapolar los bots.
+            let lane_cur = arena.bot_lane[idx];
+            let v_limit = arena.track.bot_speed_limit(s_i, lane_cur);
+            let mut target_spd = bot_cruise_speed(slot_id.0).min(v_limit);
 
-            let turn = (yaw_err * 3.0).clamp(-3.2, 3.2);
-            arena.car[idx].yaw = normalize_angle(arena.car[idx].yaw + turn * TICK_DT);
-            arena.steer_vis[idx] = (-yaw_err * 1.3).clamp(-1.0, 1.0);
+            // Un humano delante en su zona: lo rodea por el lado que le queda más cerca y, mientras
+            // siga en su pasillo, no va más rápido que él (no lo embiste). Uno transparente (parado o
+            // recién colocado) solo se rodea: los bots lo atraviesan si no les da tiempo.
+            let h_gap = arena.bot_h_gap[idx];
+            if h_gap.is_finite() {
+                let (h_lat, h_v) = (arena.bot_h_lat[idx], arena.bot_h_speed[idx]);
+                let lat = arena.track_lat[idx];
+                let side = if lat >= h_lat { 1.0 } else { -1.0 };
+                let mut pass = h_lat + side * 3.4;
+                if pass.abs() > 7.4 {
+                    pass = h_lat - side * 3.4;
+                }
+                arena.bot_lane_target[idx] = pass.clamp(-7.4, 7.4);
+                if !arena.bot_h_ghost[idx] && (lat - h_lat).abs() < 2.4 && speed > h_v {
+                    target_spd = target_spd.min((h_v + 0.8 * (h_gap - 1.0).max(0.0)).max(h_v));
+                }
+            }
 
-            let corner_brake = (1.0 - yaw_err.abs() * 0.42).max(0.56);
-            let target_spd = MAX_SPEED * arena.bot_skill[idx] * corner_brake;
-            arena.car[idx].speed = lerp(arena.car[idx].speed, target_spd, TICK_DT * 2.2);
+            // El carril seguido va hacia el buscado poco a poco y se aparta de los de al lado. El
+            // empujón mueve también el carril buscado: si no, el bot volvía a él en el tick siguiente y
+            // no se apartaba más de 6 cm (seguían rozándose en paralelo). Pero no lo saca de la banda
+            // de los cambios de carril (±6,5 m) salvo rodeando a un humano: con ±7,4, el pelotón
+            // empujaba los carriles hacia los muros y los bots iban rozándolos.
+            let dl = (arena.bot_lane_target[idx] - lane_cur)
+                .clamp(-BOT_LANE_SPEED * TICK_DT, BOT_LANE_SPEED * TICK_DT);
+            let push = (arena.bot_push[idx] * 0.6).clamp(-1.2, 1.2) * TICK_DT;
+            arena.bot_lane[idx] = (lane_cur + dl + push).clamp(-7.6, 7.6);
+            let target = arena.bot_lane_target[idx];
+            let band = if h_gap.is_finite() { 7.4 } else { target.abs().clamp(6.5, 7.4) };
+            arena.bot_lane_target[idx] = (target + push).clamp(-band, band);
+
+            // Dirección: persecución pura del punto de mira, con el ritmo de giro limitado por la
+            // aceleración lateral y cambiando de forma gradual (antes, giro proporcional al error de
+            // rumbo: morros que oscilaban). La regla está en `shared`: el cliente la usa para
+            // extrapolar los bots.
+            let w_target = arena.track.bot_turn_target(
+                tf.translation.x,
+                tf.translation.z,
+                arena.car[idx].yaw,
+                s_i,
+                arena.bot_lane[idx],
+                speed,
+            );
+            let w_prev = arena.bot_turn[idx];
+            let w = w_prev + (w_target - w_prev).clamp(-12.0 * TICK_DT, 12.0 * TICK_DT);
+            arena.bot_turn[idx] = w;
+            arena.car[idx].yaw = normalize_angle(arena.car[idx].yaw + w * TICK_DT);
+            arena.steer_vis[idx] = (-w / turn_capacity(speed).max(0.8)).clamp(-1.0, 1.0);
+
+            arena.car[idx].speed = (speed
+                + (target_spd - speed).clamp(-BOT_MAX_BRAKE * TICK_DT, BOT_MAX_ACCEL * TICK_DT))
+                .max(0.0);
             arena.is_boosting[idx] = false;
-            arena.is_drifting[idx] = yaw_err.abs() > 0.35 && arena.car[idx].speed > 14.0;
+            arena.is_drifting[idx] = speed > 14.0 && (w * speed).abs() > 26.0;
 
             lin_vel.0 = Vec3::new(
                 arena.car[idx].yaw.sin() * arena.car[idx].speed,
                 0.0,
                 arena.car[idx].yaw.cos() * arena.car[idx].speed,
             );
-        } else if let Some(&(mut inp, rst)) = human_cmds.get(&slot_id.0) {
-            if rst {
-                let sample = arena.track.sample_at_distance(arena.track_s[idx], 0.0);
-                tf.translation = Vec3::new(sample.x, CAR_RADIUS, sample.z);
+        } else if let Some(&(start, end, inp, reset)) = human_moves.get(&idx) {
+            let (dx, dz) = (end.x - start.x, end.z - start.z);
+            if reset || dx * dx + dz * dz > 16.0 {
+                // Reset: se coloca sin arrastrar a los bots que haya en medio y es transparente para
+                // ellos 2 s. Antes solo contaba si movía el camión más de 4 m: con uno a menos de 4 m
+                // del eje, el camión parado se volvía sólido a los 0,2 s en mitad del tráfico.
+                tf.translation = Vec3::new(end.x, CAR_RADIUS, end.z);
                 lin_vel.0 = Vec3::ZERO;
-                arena.car[idx] = CarState {
-                    x: sample.x,
-                    z: sample.z,
-                    yaw: sample.yaw,
-                    speed: 0.0,
-                    seg_hint: Some(sample.seg_idx),
-                };
-                continue;
+                arena.ghost_until[idx] = arena.server_tick + HUMAN_GHOST_TICKS;
+            } else {
+                // Avian lo lleva exactamente a `end` en este paso (es cinemático) y empuja a los bots
+                // que encuentre.
+                lin_vel.0 = Vec3::new(dx / TICK_DT, 0.0, dz / TICK_DT);
             }
-            inp.reset = false;
-            let mut st = arena.car[idx];
-            let (vx, vz) = step_car_kinematics(&mut st, inp, TICK_DT);
-            arena.car[idx] = st;
+            arena.car[idx] = end;
+            let ghost =
+                end.speed.abs() < HUMAN_GHOST_SPEED || arena.server_tick < arena.ghost_until[idx];
+            if ghost != arena.is_ghost[idx] {
+                arena.is_ghost[idx] = ghost;
+                if let Some(e) = arena.bevy_entity[idx] {
+                    commands.entity(e).insert(human_layers(ghost));
+                }
+            }
             arena.steer_vis[idx] = inp.steer;
-            arena.is_boosting[idx] = inp.boost && st.speed > 5.0;
-            arena.is_drifting[idx] = inp.steer.abs() > 0.5 && st.speed > 15.0;
-            lin_vel.0 = Vec3::new(vx, 0.0, vz);
+            arena.is_boosting[idx] = inp.boost && end.speed > 5.0;
+            arena.is_drifting[idx] = inp.steer.abs() > 0.5 && end.speed > 15.0;
         }
+    }
+
+    // Una línea cada 600 ticks (30 s a 20 Hz) para vigilar que el tráfico de bots fluye: un atasco
+    // general se ve aquí como muchos parados.
+    if arena.server_tick % 600 == 0 {
+        let (mut n, mut sum, mut stopped) = (0u32, 0.0f32, 0u32);
+        for &id in &arena.active_ids_dense {
+            let i = id as usize;
+            if arena.is_bot[i] && arena.active[i] {
+                n += 1;
+                sum += arena.car[i].speed;
+                if arena.car[i].speed.abs() < 2.0 {
+                    stopped += 1;
+                }
+            }
+        }
+        if n > 0 {
+            println!(
+                "[i] Bots: {} | velocidad media {:.0} km/h | parados {}",
+                n,
+                sum / n as f32 * 3.6,
+                stopped
+            );
+        }
+    }
+}
+
+/// Vecino para la física compartida a partir de una pose extrapolada.
+fn neighbor_from_pose(track: &TrackData, pose: &shared::track::TrackPose) -> NeighborSphere {
+    let (x, z, yaw) = track.pose_to_world(pose);
+    NeighborSphere {
+        x,
+        z,
+        vx: yaw.sin() * pose.speed,
+        vz: yaw.cos() * pose.speed,
     }
 }
 
@@ -493,7 +870,6 @@ fn post_physics_broadcast_system(
     mut q_trucks: Query<(&TruckSlotId, &mut Transform, &mut LinearVelocity)>,
 ) {
     let total_len = arena.track.total_length;
-    let max_lat = WALL_HALF_WIDTH - CAR_RADIUS;
 
     arena.grid.clear();
     arena.active_ids_dense.clear();
@@ -508,24 +884,32 @@ fn post_physics_broadcast_system(
             continue;
         }
 
-        let mut rx = tf.translation.x;
-        let mut rz = tf.translation.z;
+        if arena.is_bot[idx] {
+            // Bots: la posición la resuelve Avian (contactos entre camiones); los muros, la misma
+            // respuesta que los humanos.
+            let mut st = arena.car[idx];
+            st.x = tf.translation.x;
+            st.z = tf.translation.z;
+            st.speed = lin_vel.0.x * st.yaw.sin() + lin_vel.0.z * st.yaw.cos();
+            if resolve_wall(&arena.track, &mut st) {
+                tf.translation.x = st.x;
+                tf.translation.z = st.z;
+                lin_vel.0 = Vec3::new(st.yaw.sin() * st.speed, 0.0, st.yaw.cos() * st.speed);
+            }
+            arena.car[idx] = st;
+        } else {
+            // Humanos: su estado es el de la física compartida; Avian solo ha llevado allí su cuerpo
+            // cinemático (se fija aquí para que no acumule errores de redondeo).
+            tf.translation.x = arena.car[idx].x;
+            tf.translation.z = arena.car[idx].z;
+        }
+        let rx = arena.car[idx].x;
+        let rz = arena.car[idx].z;
         let proj = arena.track.project(rx, rz, arena.car[idx].seg_hint);
         arena.car[idx].seg_hint = Some(proj.seg_idx);
-
-        if proj.lateral.abs() > max_lat {
-            let sign = proj.lateral.signum();
-            let excess = proj.lateral.abs() - max_lat;
-            rx -= proj.rx * sign * excess;
-            rz -= proj.rz * sign * excess;
-            tf.translation.x = rx;
-            tf.translation.z = rz;
-            lin_vel.0 *= 0.84;
-            arena.car[idx].speed *= 0.84;
-        } else {
-            arena.car[idx].speed =
-                lin_vel.0.x * arena.car[idx].yaw.sin() + lin_vel.0.z * arena.car[idx].yaw.cos();
-        }
+        arena.track_lat[idx] = proj.lateral;
+        let c = arena.car[idx];
+        arena.track_v[idx] = c.speed * (c.yaw.sin() * proj.tx + c.yaw.cos() * proj.tz);
 
         let prev_s = arena.track_s[idx];
         arena.track_s[idx] = proj.s;
@@ -536,8 +920,6 @@ fn post_physics_broadcast_system(
         }
         arena.total_progress[idx] = (arena.lap[idx] as f32 - 1.0) * total_len + proj.s;
 
-        arena.car[idx].x = rx;
-        arena.car[idx].z = rz;
         pos_x_arr[idx] = rx;
         pos_z_arr[idx] = rz;
 
@@ -661,8 +1043,20 @@ fn post_physics_broadcast_system(
                         near_count: near_ids.len() as u8,
                         mid_count: mid_ids.len() as u8,
                         far_count: far_ids.len() as u8,
+                        input_depth: (session.newest_tick as i64 - session.ack_client_tick as i64)
+                            .clamp(-128, 127) as i8,
+                        input_starved: session.starved,
+                        reset_age: session.reset_applied_tick.map_or(0, |t| {
+                            let age = session.ack_client_tick.wrapping_sub(t);
+                            if age < RESET_ECHO_TICKS {
+                                age as u8 + 1
+                            } else {
+                                0
+                            }
+                        }),
                     },
                 );
+                session.starved = 0;
 
                 let make_flags = |eidx: usize| -> u8 {
                     (if is_bot[eidx] { FLAG_IS_BOT } else { 0 })
