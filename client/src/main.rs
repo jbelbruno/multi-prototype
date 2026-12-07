@@ -67,6 +67,10 @@ struct NetGameState {
     /// se sumen; en cuanto un snapshot lo muestra se vuelve a seguir al servidor, y así un cambio que
     /// otro jugador haga justo después no se pierde en la siguiente pulsación propia.
     fleet_sent: Option<u16>,
+    /// Total del último snapshot procesado al enviar `fleet_sent`. Si son iguales (una pulsación que
+    /// deshace la anterior, o un tope), un snapshot con ese total puede ser anterior al pedido y no
+    /// prueba nada: entonces solo se suelta a los 2 s.
+    fleet_sent_base: u16,
     /// ±100 pedidos y aún no enviados (ver `hotkeys_system`).
     pending_fleet_delta: i32,
     /// Llegada (s, `real_secs`) del último snapshot de la sesión actual; -100 sin conexión y hasta el
@@ -131,6 +135,7 @@ impl NetGameState {
             target_racers: DEFAULT_TOTAL_RACERS,
             last_fleet_change: -100.0,
             fleet_sent: None,
+            fleet_sent_base: 0,
             pending_fleet_delta: 0,
             last_snapshot_at: -100.0,
             last_server_tick: None,
@@ -367,7 +372,10 @@ fn receive_network_system(
                 // La flota es global (otro jugador puede cambiarla): el HUD y los ±100 parten del total
                 // del servidor, salvo mientras se espera a que muestre el que acabamos de enviar.
                 if let Some(sent) = state.fleet_sent {
-                    if hdr.total_racers == sent || real_now - state.last_fleet_change > 2.0 {
+                    // Un `+100` y enseguida un `-100` envían el total que aún traen los snapshots en
+                    // vuelo, generados antes del primer cambio: esa coincidencia no cuenta.
+                    let applied = hdr.total_racers == sent && sent != state.fleet_sent_base;
+                    if applied || real_now - state.last_fleet_change > 2.0 {
                         // Ya aplicado, o lo pisó el pedido de otro jugador: volver a seguir al servidor.
                         state.fleet_sent = None;
                     }
@@ -592,6 +600,7 @@ fn hotkeys_system(
             .clamp(50, (MAX_ENTITIES - 2) as i32);
         state.target_racers = next as u16;
         state.fleet_sent = Some(state.target_racers);
+        state.fleet_sent_base = state.total_racers;
         state.pending_fleet_delta = 0;
         state.last_fleet_change = now;
         fleet_changed = true;
