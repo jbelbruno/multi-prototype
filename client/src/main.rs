@@ -60,14 +60,23 @@ struct NetGameState {
 
     // Configuración ajustable en vivo
     target_racers: u16,
-    /// Momento (s, reloj real) del último cambio local de flota; mientras sea reciente no se pisa con
-    /// el del servidor.
+    /// Momento (s, `real_secs`) del último cambio local de flota.
     last_fleet_change: f64,
+    /// Último total enviado que aún no ha aparecido en ningún snapshot. Mientras lo esté (2 s como
+    /// mucho) `target_racers` no se pisa con el total del servidor, para que dos pulsaciones seguidas
+    /// se sumen; en cuanto un snapshot lo muestra se vuelve a seguir al servidor, y así un cambio que
+    /// otro jugador haga justo después no se pierde en la siguiente pulsación propia.
+    fleet_sent: Option<u16>,
     /// ±100 pedidos y aún no enviados (ver `hotkeys_system`).
     pending_fleet_delta: i32,
-    /// Llegada (s, reloj real) del último snapshot de la sesión actual; -100 sin conexión y hasta el
+    /// Llegada (s, `real_secs`) del último snapshot de la sesión actual; -100 sin conexión y hasta el
     /// primer snapshot tras cada MSG_WELCOME. La calcula `receive_network_system` en cada frame.
     last_snapshot_at: f64,
+    /// `server_tick` del último snapshot procesado. Si el primero de una sesión trae uno menor, es otra
+    /// instancia del servidor (un redespliegue o un reinicio).
+    last_server_tick: Option<u32>,
+    /// El próximo snapshot es el primero de la sesión (se activa con cada MSG_WELCOME).
+    session_first_snapshot: bool,
     ring1_radius: u16,
     camera_mode: u8,
 
@@ -85,7 +94,11 @@ struct NetGameState {
     ring1_neighbors: Vec<NeighborSphere>,
 
     // Estado SoA de los 1.536 posibles camiones (Dead-Reckoning + Convergencia exponencial)
+    /// Llegada (s, `real_secs`) del último registro de cada camión; -100 = no visto.
     last_seen_time: Vec<f64>,
+    /// Número de la bandeja (una por frame) en la que se colocó de golpe cada camión, y el de la actual.
+    placed_batch: Vec<u32>,
+    ingest_batch: u32,
     render_x: Vec<f32>,
     render_z: Vec<f32>,
     render_yaw: Vec<f32>,
@@ -117,8 +130,11 @@ impl NetGameState {
 
             target_racers: DEFAULT_TOTAL_RACERS,
             last_fleet_change: -100.0,
+            fleet_sent: None,
             pending_fleet_delta: 0,
             last_snapshot_at: -100.0,
+            last_server_tick: None,
+            session_first_snapshot: false,
             ring1_radius: DEFAULT_RING1_RADIUS as u16,
             camera_mode: 0,
 
@@ -134,6 +150,8 @@ impl NetGameState {
             ring1_neighbors: Vec::with_capacity(MAX_RING1_COUNT),
 
             last_seen_time: vec![-100.0; MAX_RENDER_TRUCKS],
+            placed_batch: vec![0; MAX_RENDER_TRUCKS],
+            ingest_batch: 0,
             render_x: vec![0.0; MAX_RENDER_TRUCKS],
             render_z: vec![0.0; MAX_RENDER_TRUCKS],
             render_yaw: vec![0.0; MAX_RENDER_TRUCKS],
@@ -159,7 +177,11 @@ impl NetGameState {
         if idx == 0 || idx >= MAX_RENDER_TRUCKS {
             return;
         }
-        let stale = (now - self.last_seen_time[idx]) > 2.5;
+        // Si se colocó de golpe en esta misma bandeja, se sigue colocando con los registros más nuevos:
+        // con varios snapshots acumulados (al volver de segundo plano, al reconectar) quedaba en la
+        // pose del más viejo y se deslizaba desde allí.
+        let stale =
+            (now - self.last_seen_time[idx]) > 2.5 || self.placed_batch[idx] == self.ingest_batch;
         self.last_seen_time[idx] = now;
         self.auth_x[idx] = x;
         self.auth_z[idx] = z;
@@ -168,6 +190,7 @@ impl NetGameState {
         self.flags[idx] = flags;
 
         if stale {
+            self.placed_batch[idx] = self.ingest_batch;
             self.render_x[idx] = x;
             self.render_z[idx] = z;
             self.render_yaw[idx] = yaw;
@@ -258,27 +281,33 @@ fn setup_scene(
         });
 }
 
+/// Segundos desde el arranque, con la hora del momento. La flota, la puerta de los ±100 y los KB/s se
+/// miden con este reloj y no con `Time` (el virtual no avanza con la pestaña oculta, porque no hay
+/// frames, y al volver solo suma 0,25 s) ni con `Time<Real>::elapsed`, que se actualiza con el
+/// instante en que terminó el render del frame anterior: en el primer frame tras un rato sin frames
+/// aún tiene la hora de antes del parón. Es el mismo reloj que `Instant::elapsed`, con el que la
+/// bandeja fecha los snapshots.
+fn real_secs(real_time: &Time<Real>) -> f64 {
+    real_time.startup().elapsed().as_secs_f64()
+}
+
 fn receive_network_system(
-    time: Res<Time>,
     real_time: Res<Time<Real>>,
     mut net: ResMut<NetClient>,
     mut state: ResMut<NetGameState>,
     track_res: Res<ClientTrack>,
 ) {
-    let now = time.elapsed_secs_f64();
-    // La flota se mide con el reloj real: el virtual no avanza con la pestaña oculta (no hay frames)
-    // y al volver solo suma 0,25 s, así que un cambio de hace minutos seguiría contando como reciente.
-    let real_now = real_time.elapsed_secs_f64();
+    let real_now = real_secs(&real_time);
 
     let (packets, connected, snapshot_age): (Vec<Vec<u8>>, bool, Option<f64>) = {
         let mut guard = net.shared.lock().unwrap();
-        if now - net.last_bw_time >= 1.0 {
-            let dt = (now - net.last_bw_time).max(0.001);
+        if real_now - net.last_bw_time >= 1.0 {
+            let dt = (real_now - net.last_bw_time).max(0.001);
             let bytes = guard.bytes_received_window;
             guard.bytes_received_window = 0;
             drop(guard);
             net.kbps = (bytes as f32 / 1024.0) / (dt as f32);
-            net.last_bw_time = now;
+            net.last_bw_time = real_now;
             guard = net.shared.lock().unwrap();
         }
         (
@@ -287,6 +316,14 @@ fn receive_network_system(
             guard.last_snapshot_rx.map(|t| t.elapsed().as_secs_f64()),
         )
     };
+    // Los registros de camiones se fechan con la llegada del snapshot más nuevo de la bandeja y no con
+    // el momento de procesarlos: al volver de segundo plano con la conexión caída, las poses de antes
+    // del corte no deben contar como recientes (se dibujaba la flota entera unos 3 s donde estaba). Y
+    // con la conexión viva, los camiones vistos antes de ocultar la pestaña cuentan como `stale` y se
+    // colocan de golpe en vez de cruzar la pista deslizándose.
+    let rx_now = snapshot_age.map_or(real_now, |age| real_now - age);
+    // Nunca 0, que es el valor inicial de `placed_batch` (camión aún no colocado).
+    state.ingest_batch = state.ingest_batch.wrapping_add(1).max(1);
 
     for pkt in packets {
         if pkt.is_empty() {
@@ -306,17 +343,36 @@ fn receive_network_system(
                     state.ring1_radius = w.ring1_radius;
                     // Sesión nueva (quizá otro servidor, con otro total): su primer snapshot fija la
                     // base de los ±100 aunque el último cambio local sea reciente.
-                    state.last_fleet_change = -100.0;
+                    state.fleet_sent = None;
+                    state.session_first_snapshot = true;
                 }
             }
             MSG_SNAPSHOT => {
                 let Some(hdr) = read_snapshot_header(&pkt) else {
                     continue;
                 };
+                // Tras un redespliegue o un reinicio, la instancia nueva usa los mismos ids para
+                // otros camiones en otros sitios: los del servidor muerto seguían en pantalla o
+                // cruzaban la pista deslizándose hasta su sitio nuevo. Su `server_tick` empieza en 0,
+                // así que el primer snapshot de la sesión lo delata. Se olvida toda la flota: cada id
+                // queda oculto hasta su primer registro, que entra como `stale` y se coloca de golpe
+                // (el propio lo refresca el render). Al reconectar al mismo servidor no se activa.
+                if std::mem::take(&mut state.session_first_snapshot)
+                    && state.last_server_tick.is_some_and(|t| hdr.server_tick < t)
+                {
+                    state.last_seen_time.fill(-100.0);
+                }
+                state.last_server_tick = Some(hdr.server_tick);
                 state.total_racers = hdr.total_racers;
-                // La flota es global (otro jugador puede cambiarla): si no la acabamos de cambiar
-                // aquí, seguir el valor del servidor para que el HUD y los ±100 partan del real.
-                if real_now - state.last_fleet_change > 2.0 {
+                // La flota es global (otro jugador puede cambiarla): el HUD y los ±100 parten del total
+                // del servidor, salvo mientras se espera a que muestre el que acabamos de enviar.
+                if let Some(sent) = state.fleet_sent {
+                    if hdr.total_racers == sent || real_now - state.last_fleet_change > 2.0 {
+                        // Ya aplicado, o lo pisó el pedido de otro jugador: volver a seguir al servidor.
+                        state.fleet_sent = None;
+                    }
+                }
+                if state.fleet_sent.is_none() {
                     state.target_racers = hdr.total_racers.clamp(50, (MAX_ENTITIES - 2) as u16);
                 }
                 state.server_tick_ms = hdr.tick_duration_us as f32 / 1000.0;
@@ -341,7 +397,7 @@ fn receive_network_system(
                         auth_self = Some(ent);
                         let idx = ent.id as usize;
                         if idx < MAX_RENDER_TRUCKS {
-                            state.last_seen_time[idx] = now;
+                            state.last_seen_time[idx] = rx_now;
                             state.flags[idx] = ent.flags;
                         }
                     } else {
@@ -352,7 +408,7 @@ fn receive_network_system(
                             ent.yaw,
                             ent.speed_mps,
                             ent.flags,
-                            now,
+                            rx_now,
                         );
                         state.ring1_neighbors.push(NeighborSphere {
                             x: ent.x,
@@ -377,7 +433,7 @@ fn receive_network_system(
                             ent.yaw,
                             ent.speed_mps,
                             ent.flags,
-                            now,
+                            rx_now,
                         );
                     }
                 }
@@ -396,7 +452,7 @@ fn receive_network_system(
                             ent.yaw,
                             ent.speed_mps,
                             ent.flags,
-                            now,
+                            rx_now,
                         );
                     }
                 }
@@ -530,11 +586,12 @@ fn hotkeys_system(
     // snapshots recientes de una conexión abierta (cargando, reconectando, o al volver de segundo
     // plano con el socket muerto) los ±100 se acumulan y se envían después. Un socket medio abierto
     // que aún no ha avisado del cierre no se detecta: haría falta un acuse del servidor.
-    let now = real_time.elapsed_secs_f64();
+    let now = real_secs(&real_time);
     if state.pending_fleet_delta != 0 && now - state.last_snapshot_at < 1.0 {
         let next = (state.target_racers as i32 + state.pending_fleet_delta)
             .clamp(50, (MAX_ENTITIES - 2) as i32);
         state.target_racers = next as u16;
+        state.fleet_sent = Some(state.target_racers);
         state.pending_fleet_delta = 0;
         state.last_fleet_change = now;
         fleet_changed = true;
@@ -642,13 +699,16 @@ fn lerp_angle(a: f32, b: f32, t: f32) -> f32 {
 /// Avanza Dead-Reckoning + Convergencia para los 1.500 camiones y sube los 24 KB al `ShaderStorageBuffer`.
 fn update_gpu_fleet_buffer_system(
     time: Res<Time>,
+    real_time: Res<Time<Real>>,
     fixed_time: Res<Time<Fixed>>,
     mut state: ResMut<NetGameState>,
     mut fleet_gpu: ResMut<FleetGpuHandle>,
     mut storage_buffers: ResMut<Assets<ShaderStorageBuffer>>,
     mut fleet_materials: ResMut<Assets<TruckFleetMaterial>>,
 ) {
-    let now = time.elapsed_secs_f64();
+    // Las edades de los registros van en el reloj de `real_secs`, como `last_seen_time`; el movimiento
+    // sigue con el delta virtual, acotado.
+    let now = real_secs(&real_time);
     let dt = time.delta_secs().min(0.05);
 
     let err_decay = (-dt * 14.0).exp();

@@ -7,6 +7,10 @@
       content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
     />
     <title>Bevy 0.20 + Avian 0.8 Racing — 1.500 Camiones (Cloud + Mobile v4)</title>
+    <!-- El servidor sirve esta página en cualquier ruta sin extensión (/jugar/, por ejemplo). Sin la
+         base, el AssetServer de Bevy pedía el shader de la flota relativo a esa ruta, recibía 404 y
+         no se dibujaba ningún camión. Trunk le pone el public_url ("/"). -->
+    <base data-trunk-public-url />
     <link data-trunk rel="rust" data-wasm-opt="z" />
     <link data-trunk rel="copy-dir" href="assets" />
     <style>
