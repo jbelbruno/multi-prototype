@@ -1,0 +1,22 @@
+{
+  "name": "Bevy 0.20 Racing 1500 (Cloud + Mobile v4)",
+  "image": "mcr.microsoft.com/devcontainers/rust:1-1-bookworm",
+  "hostRequirements": {
+    "cpus": 4,
+    "memory": "8gb"
+  },
+  "postCreateCommand": "sudo apt-get update && sudo apt-get install -y pkg-config libasound2-dev libudev-dev libx11-dev libxcursor-dev libxi-dev libxrandr-dev libwayland-dev libxkbcommon-dev && rustup target add wasm32-unknown-unknown && curl -fsSL https://github.com/trunk-rs/trunk/releases/latest/download/trunk-x86_64-unknown-linux-gnu.tar.gz | sudo tar -xzf - -C /usr/local/bin",
+  "forwardPorts": [8080, 8081],
+  "portsAttributes": {
+    "8081": {
+      "label": "Juego Unificado (Web + WS 8081)",
+      "onAutoForward": "openBrowser",
+      "visibility": "public"
+    },
+    "8080": {
+      "label": "Trunk Dev Server (Opcional)",
+      "onAutoForward": "silent",
+      "visibility": "public"
+    }
+  }
+}

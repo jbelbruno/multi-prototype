@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: bevy-racing-1500-v4
+    runtime: docker
+    plan: starter
+    healthCheckPath: /healthz
+    envVars:
+      - key: PORT
+        value: 8081
+      - key: STATIC_DIR
+        value: /app/client/dist

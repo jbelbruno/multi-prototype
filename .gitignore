@@ -1,0 +1,3 @@
+# Compilación de Rust y salida de trunk
+/target/
+/client/dist/
