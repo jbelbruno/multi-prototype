@@ -98,7 +98,8 @@ struct NetGameState {
     ring1_neighbors: Vec<NeighborSphere>,
 
     // Estado SoA de los 1.536 posibles camiones (Dead-Reckoning + Convergencia exponencial)
-    /// Llegada (s, `real_secs`) del último registro de cada camión; -100 = no visto.
+    /// Llegada (s, `real_secs`) del snapshot más nuevo de la bandeja que trajo el último registro de
+    /// cada camión (el propio lo refresca el render en cada frame); -100 = no visto.
     last_seen_time: Vec<f64>,
     /// Número de la bandeja (una por frame) en la que se colocó de golpe cada camión, y el de la actual.
     placed_batch: Vec<u32>,
@@ -324,8 +325,9 @@ fn receive_network_system(
     // Los registros de camiones se fechan con la llegada del snapshot más nuevo de la bandeja y no con
     // el momento de procesarlos: al volver de segundo plano con la conexión caída, las poses de antes
     // del corte no deben contar como recientes (se dibujaba la flota entera unos 3 s donde estaba). Y
-    // con la conexión viva, los camiones vistos antes de ocultar la pestaña cuentan como `stale` y se
-    // colocan de golpe en vez de cruzar la pista deslizándose.
+    // con la conexión viva, si la pestaña estuvo oculta más de 2,5 s, los camiones vistos antes de
+    // ocultarla cuentan como `stale` y se colocan de golpe en vez de cruzar la pista deslizándose; tras
+    // un parón más corto se deslizan hasta su registro nuevo, como tras un tirón.
     let rx_now = snapshot_age.map_or(real_now, |age| real_now - age);
     // Nunca 0, que es el valor inicial de `placed_batch` (camión aún no colocado).
     state.ingest_batch = state.ingest_batch.wrapping_add(1).max(1);
