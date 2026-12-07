@@ -1,0 +1,37 @@
+[package]
+name = "server"
+version = "0.6.0"
+edition = "2021"
+
+[features]
+# WebTransport es opcional (--features webtransport): wtransport 0.5 no compila con
+# quinn-proto >= 0.11.10 y Railway no admite UDP entrante. Sin él, el cliente usa WebSocket.
+default = []
+webtransport = ["dep:wtransport"]
+
+[dependencies]
+shared = { path = "../shared" }
+# Servidor headless: sin las features por defecto (render, wgpu, audio, ventana, gamepad...),
+# que multiplican el tiempo de build y no se usan. Solo lo que piden el App y Avian.
+bevy = { version = "0.20", default-features = false, features = [
+    "std",
+    "multi_threaded",
+    "async_executor",
+    "bevy_log",
+    "bevy_asset",
+    "bevy_scene",
+    "bevy_mesh",
+] }
+# Sin debug-plugin (arrastra bevy_render y bevy_gizmos), bevy_picking ni bevy_scene (arrastra bevy_camera).
+avian3d = { version = "0.8", default-features = false, features = [
+    "3d",
+    "parry-f32",
+    "xpbd_joints",
+    "parallel",
+    "collider-from-mesh",
+] }
+bytes = { workspace = true }
+tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
+futures-util = { workspace = true }
+wtransport = { workspace = true, optional = true }

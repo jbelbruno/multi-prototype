@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="es">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <title>Bevy 0.20 + Avian 0.8 Racing — 1.500 Camiones (Cloud + Mobile v4)</title>
+    <!-- El servidor sirve esta página en cualquier ruta sin extensión (/jugar/, por ejemplo). Sin la
+         base, el AssetServer de Bevy pedía el shader de la flota relativo a esa ruta, recibía 404 y
+         no se dibujaba ningún camión. Trunk le pone el public_url ("/"). -->
+    <base data-trunk-public-url />
+    <link data-trunk rel="rust" data-wasm-opt="z" />
+    <link data-trunk rel="copy-dir" href="assets" />
+    <style>
+      * {
+        box-sizing: border-box;
+        -webkit-tap-highlight-color: transparent;
+        user-select: none;
+        -webkit-user-select: none;
+      }
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #9ec5e8;
+        touch-action: none;
+        font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      }
+      canvas {
+        display: block;
+        width: 100vw !important;
+        height: 100vh !important;
+        outline: none;
+      }
+
+      /* Barra superior derecha de acciones rápidas (táctil + mouse) */
+      #quick-bar {
+        position: fixed;
+        top: 10px;
+        right: 10px;
+        display: flex;
+        gap: 6px;
+        z-index: 30;
+        flex-wrap: wrap;
+        justify-content: flex-end;
+        max-width: 56vw;
+      }
+      .qbtn {
+        background: rgba(15, 23, 42, 0.82);
+        color: #f8fafc;
+        border: 1px solid rgba(255, 255, 255, 0.24);
+        border-radius: 9px;
+        padding: 8px 11px;
+        font-size: 12px;
+        font-weight: 700;
+        cursor: pointer;
+        backdrop-filter: blur(6px);
+        touch-action: manipulation;
+      }
+      .qbtn:active,
+      .qbtn.pressed {
+        background: rgba(56, 189, 248, 0.45);
+        transform: scale(0.96);
+      }
+
+      /* Controles de conducción táctiles inferiores (visibles en pantallas táctiles o móviles) */
+      #touch-layer {
+        position: fixed;
+        inset: 0;
+        pointer-events: none;
+        z-index: 25;
+        display: none;
+      }
+      body.touch-enabled #touch-layer {
+        display: block;
+      }
+
+      #joy-zone {
+        position: absolute;
+        left: 18px;
+        bottom: 22px;
+        width: 150px;
+        height: 150px;
+        border-radius: 50%;
+        background: rgba(15, 23, 42, 0.42);
+        border: 2px solid rgba(255, 255, 255, 0.32);
+        pointer-events: auto;
+        touch-action: none;
+      }
+      #joy-knob {
+        position: absolute;
+        left: 50%;
+        top: 50%;
+        width: 58px;
+        height: 58px;
+        margin-left: -29px;
+        margin-top: -29px;
+        border-radius: 50%;
+        background: rgba(250, 204, 21, 0.88);
+        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+        pointer-events: none;
+      }
+
+      #pedals {
+        position: absolute;
+        right: 18px;
+        bottom: 24px;
+        display: flex;
+        gap: 12px;
+        align-items: flex-end;
+        pointer-events: auto;
+      }
+      .pedal {
+        border-radius: 16px;
+        font-weight: 800;
+        letter-spacing: 0.03em;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        color: #fff;
+        border: 2px solid rgba(255, 255, 255, 0.35);
+        box-shadow: 0 6px 18px rgba(0, 0, 0, 0.32);
+        touch-action: none;
+      }
+      #btn-brake {
+        width: 78px;
+        height: 78px;
+        background: rgba(239, 68, 68, 0.78);
+        font-size: 12px;
+      }
+      #btn-boost {
+        width: 96px;
+        height: 96px;
+        background: linear-gradient(145deg, rgba(249, 115, 22, 0.9), rgba(234, 179, 8, 0.9));
+        font-size: 14px;
+      }
+      .pedal.active {
+        transform: scale(0.93);
+        filter: brightness(1.2);
+      }
+      #no-webgpu {
+        position: fixed;
+        inset: 0;
+        z-index: 1000;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+        text-align: center;
+        background: #9ec5e8;
+        color: #10233a;
+        font-size: 17px;
+      }
+      #no-webgpu[hidden] {
+        display: none;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="quick-bar">
+      <button class="qbtn" id="btn-cam" type="button">Cámara</button>
+      <button class="qbtn" id="btn-reset" type="button">Reset</button>
+      <button class="qbtn" id="btn-minus" type="button">-100</button>
+      <button class="qbtn" id="btn-plus" type="button">+100</button>
+      <button class="qbtn" id="btn-touch-toggle" type="button">Touch UI</button>
+    </div>
+
+    <div id="no-webgpu" hidden>
+      <p><strong>Este navegador no tiene WebGPU disponible.</strong></p>
+      <p>El juego dibuja la flota con WebGPU. Ábrelo en un navegador que lo soporte (por ejemplo, Chrome o Edge actualizados) y por https.</p>
+    </div>
+    <script>
+      // Sin WebGPU, Bevy entra en pánico y la página queda en blanco: mejor avisar.
+      (async function checkWebGpu() {
+        let ok = window.isSecureContext && !!navigator.gpu;
+        if (ok) {
+          try {
+            ok = !!(await navigator.gpu.requestAdapter());
+          } catch (_) {
+            ok = false;
+          }
+        }
+        if (!ok) document.getElementById("no-webgpu").hidden = false;
+      })();
+    </script>
+
+    <div id="touch-layer">
+      <div id="joy-zone">
+        <div id="joy-knob"></div>
+      </div>
+      <div id="pedals">
+        <div class="pedal" id="btn-brake">FRENO</div>
+        <div class="pedal" id="btn-boost">TURBO</div>
+      </div>
+    </div>
+
+    <script>
+      window.__RACING_TOUCH = {
+        active: false,
+        steer: 0,
+        throttle: 0,
+        boost: false,
+        brake: false,
+        camClicks: 0,
+        resetClicks: 0,
+        fleetDelta: 0,
+      };
+
+      (function initMobileControls() {
+        const state = window.__RACING_TOUCH;
+        const isTouchDevice =
+          "ontouchstart" in window ||
+          navigator.maxTouchPoints > 0 ||
+          window.matchMedia("(pointer: coarse)").matches;
+
+        if (isTouchDevice) {
+          document.body.classList.add("touch-enabled");
+        }
+
+        document.getElementById("btn-touch-toggle").addEventListener("click", () => {
+          document.body.classList.toggle("touch-enabled");
+        });
+        document.getElementById("btn-cam").addEventListener("click", () => {
+          state.camClicks++;
+        });
+        document.getElementById("btn-reset").addEventListener("click", () => {
+          state.resetClicks++;
+        });
+        document.getElementById("btn-minus").addEventListener("click", () => {
+          state.fleetDelta -= 100;
+        });
+        document.getElementById("btn-plus").addEventListener("click", () => {
+          state.fleetDelta += 100;
+        });
+        // Un clic o un toque en los controles HTML no debe quitarle el foco al canvas: winit solo
+        // escucha el teclado en el canvas, y un botón con foco repetiría su acción al pulsar Espacio
+        // (turbo). Se cancela el mousedown en los contenedores, así que cubre botones, huecos,
+        // joystick y pedales; pointerdown, pointerup y click siguen llegando.
+        ["quick-bar", "joy-zone", "pedals"].forEach((id) => {
+          document.getElementById(id).addEventListener("mousedown", (e) => e.preventDefault());
+        });
+        // Firefox no aplica :active si se cancela el mousedown: el estado pulsado va con una clase.
+        document.querySelectorAll(".qbtn").forEach((btn) => {
+          btn.addEventListener("pointerdown", () => btn.classList.add("pressed"));
+          for (const ev of ["pointerup", "pointercancel", "pointerleave"]) {
+            btn.addEventListener(ev, () => btn.classList.remove("pressed"));
+          }
+        });
+
+        // Joystick virtual proporcional (arrastrar izquierda/derecha dobla y auto-acelera suave; arriba/abajo regula)
+        const zone = document.getElementById("joy-zone");
+        const knob = document.getElementById("joy-knob");
+        let joyPointerId = null;
+        const maxR = 52;
+
+        function updateJoy(clientX, clientY) {
+          const rect = zone.getBoundingClientRect();
+          const cx = rect.left + rect.width * 0.5;
+          const cy = rect.top + rect.height * 0.5;
+          let dx = clientX - cx;
+          let dy = clientY - cy;
+          const dist = Math.hypot(dx, dy);
+          if (dist > maxR) {
+            dx = (dx / dist) * maxR;
+            dy = (dy / dist) * maxR;
+          }
+          knob.style.transform = `translate(${dx}px, ${dy}px)`;
+          state.steer = Math.max(-1, Math.min(1, dx / maxR));
+          // Empujar hacia arriba acelera al 100%; mantener al centro mientras doblas acelera al 85%; hacia abajo frena/reversa
+          const normY = -dy / maxR;
+          state.throttle = normY < -0.25 ? normY : Math.max(0.85, normY);
+        }
+
+        function resetJoy() {
+          joyPointerId = null;
+          state.active = false;
+          state.steer = 0;
+          state.throttle = 0;
+          knob.style.transform = "translate(0px, 0px)";
+        }
+
+        zone.addEventListener("pointerdown", (e) => {
+          if (joyPointerId !== null) return;
+          joyPointerId = e.pointerId;
+          zone.setPointerCapture(e.pointerId);
+          state.active = true;
+          updateJoy(e.clientX, e.clientY);
+        });
+        zone.addEventListener("pointermove", (e) => {
+          if (e.pointerId === joyPointerId) updateJoy(e.clientX, e.clientY);
+        });
+        zone.addEventListener("pointerup", (e) => {
+          if (e.pointerId === joyPointerId) resetJoy();
+        });
+        zone.addEventListener("pointercancel", (e) => {
+          if (e.pointerId === joyPointerId) resetJoy();
+        });
+
+        function bindPedal(el, key) {
+          el.addEventListener("pointerdown", (e) => {
+            el.setPointerCapture(e.pointerId);
+            state[key] = true;
+            el.classList.add("active");
+          });
+          const release = () => {
+            state[key] = false;
+            el.classList.remove("active");
+          };
+          el.addEventListener("pointerup", release);
+          el.addEventListener("pointercancel", release);
+        }
+
+        bindPedal(document.getElementById("btn-boost"), "boost");
+        bindPedal(document.getElementById("btn-brake"), "brake");
+      })();
+    </script>
+  </body>
+</html>
